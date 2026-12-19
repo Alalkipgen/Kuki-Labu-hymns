@@ -1,0 +1,139 @@
+name: Publish hymn update
+
+# Builds one hymn update from the private Kuki-Labu-Data with the app
+# repository's tools and publishes it as this repository's release
+# (Kuki-Labu docs/DATA.md, "Hymn updates"). This repository is public, so
+# its logs are too: the tools print counts, ids and file names, never
+# hymn texts, and the release holds only the signed manifest and the
+# sealed pack.
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "staging (test APKs) or prod (released app; the owner approves)"
+        type: choice
+        options: [staging, prod]
+        default: staging
+      min_app_version_code:
+        description: "Oldest app versionCode that can read this data (0 = every app)"
+        type: string
+        default: "0"
+      allow_book_removal:
+        description: "A whole book is withdrawn (its rights): let it disappear"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-hymn-update
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Each channel's pack and signing keys live in its own environment;
+    # release (prod) requires the owner's approval for every run.
+    environment: ${{ inputs.channel == 'prod' && 'release' || 'staging' }}
+    env:
+      CHANNEL: ${{ inputs.channel }}
+      MIN_APP: ${{ inputs.min_app_version_code }}
+      ALLOW_BOOK_REMOVAL: ${{ inputs.allow_book_removal }}
+    steps:
+      - name: Inputs and secrets
+        env:
+          PACK_KEY_B64: ${{ secrets.PACK_KEY_B64 }}
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          DATA_DEPLOY_KEY: ${{ secrets.DATA_DEPLOY_KEY }}
+        run: |
+          if ! [[ "$MIN_APP" =~ ^[0-9]{1,9}$ ]]; then
+            echo "::error::min_app_version_code must be a whole number"; exit 1
+          fi
+          for name in PACK_KEY_B64 SIGNING_KEY DATA_DEPLOY_KEY; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Secret $name is not set for this environment."; exit 1
+            fi
+          done
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: Alalkipgen/Kuki-Labu
+          ref: main
+          path: app
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: Alalkipgen/Kuki-Labu-Data
+          ssh-key: ${{ secrets.DATA_DEPLOY_KEY }}
+          path: app/private-data
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Previous update (hymn numbers and dataVersion are checked against it)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACK_KEY_B64: ${{ secrets.PACK_KEY_B64 }}
+        working-directory: app
+        run: |
+          prev="$RUNNER_TEMP/previous"
+          mkdir -p "$prev"
+          if [ "$CHANNEL" = staging ]; then
+            tag=staging
+            gh release view staging --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || tag=""
+          else
+            tag="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName 2>/dev/null || true)"
+          fi
+          if [ -z "$tag" ]; then
+            echo "No previous $CHANNEL update: this is the first."
+            exit 0
+          fi
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$prev" \
+            --pattern manifest.json --pattern 'hymns-v*.klp'
+          java tool/PackSeal.java open --key-env PACK_KEY_B64 "$prev"/hymns-v*.klp "$prev/pack.json" >/dev/null
+          echo "PREVIOUS_ARGS=--previous-manifest $prev/manifest.json --previous-pack $prev/pack.json" >> "$GITHUB_ENV"
+          echo "Previous $CHANNEL update: $tag"
+      - name: Build the update (signed manifest, sealed pack)
+        env:
+          PACK_KEY_B64: ${{ secrets.PACK_KEY_B64 }}
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        working-directory: app
+        run: |
+          extra=()
+          if [ "$ALLOW_BOOK_REMOVAL" = true ]; then extra+=(--allow-book-removal); fi
+          # shellcheck disable=SC2086 # PREVIOUS_ARGS is two flag/path pairs
+          python3 tool/publish_pack.py --channel "$CHANNEL" --out "$RUNNER_TEMP/out" \
+            --pack-key-env PACK_KEY_B64 --signing-key-env SIGNING_KEY \
+            --min-app-version-code "$MIN_APP" ${PREVIOUS_ARGS:-} "${extra[@]}"
+          version="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["dataVersion"])' "$RUNNER_TEMP/out/manifest.json")"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="Hymn data v$VERSION for the Kuki-Labu app ($CHANNEL). Signed manifest and sealed pack; the app checks both before adding the hymns."
+          if [ "$CHANNEL" = staging ]; then
+            gh release delete staging --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag 2>/dev/null || true
+            gh release create staging --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+              --title "Staging: hymn data v$VERSION" --notes "$notes" "$RUNNER_TEMP"/out/*
+          else
+            gh release create "data-v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+              --title "Hymn data v$VERSION" --notes "$notes" "$RUNNER_TEMP"/out/*
+          fi
+      - name: Verify like an app
+        env:
+          PACK_KEY_B64: ${{ secrets.PACK_KEY_B64 }}
+        working-directory: app
+        run: |
+          # Release downloads can take a few seconds to appear.
+          for attempt in 1 2 3 4 5 6; do
+            if python3 tool/verify_published.py --channel "$CHANNEL" --key-env PACK_KEY_B64 --expect-version "$VERSION"; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::The published update does not check out the way an app checks it."
+          exit 1
